@@ -34,7 +34,13 @@ import asyncio
 import json
 import logging
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
+
+from nightmarenet_server.shutdown import (
+    WS_CLOSE_CODE,
+    WS_CLOSE_REASON,
+    is_shutting_down,
+)
 
 try:
     from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -120,6 +126,39 @@ class RunBroker:
 
 
 _BROKER = RunBroker()
+_ACTIVE_WEBSOCKETS: Set[Any] = set()
+_WS_LOCK = threading.Lock()
+
+
+def _track_websocket(websocket: Any) -> None:
+    with _WS_LOCK:
+        _ACTIVE_WEBSOCKETS.add(websocket)
+
+
+def _untrack_websocket(websocket: Any) -> None:
+    with _WS_LOCK:
+        _ACTIVE_WEBSOCKETS.discard(websocket)
+
+
+async def close_all_websockets(
+    code: int = WS_CLOSE_CODE,
+    reason: str = WS_CLOSE_REASON,
+) -> int:
+    """Close every active WebSocket with *code* and *reason*.
+
+    Returns the number of connections that were closed.
+    """
+    with _WS_LOCK:
+        sockets = list(_ACTIVE_WEBSOCKETS)
+
+    closed = 0
+    for websocket in sockets:
+        try:
+            await websocket.close(code=code, reason=reason)
+            closed += 1
+        except Exception:
+            logger.debug("Failed to close WebSocket during shutdown", exc_info=True)
+    return closed
 
 
 def get_broker() -> RunBroker:
@@ -141,11 +180,19 @@ def build_realtime_router() -> Optional[Any]:
 
     @router.websocket("/runs/{run_id}")
     async def stream_run_events(websocket: WebSocket, run_id: str) -> None:
+        if is_shutting_down():
+            await websocket.close(code=WS_CLOSE_CODE, reason=WS_CLOSE_REASON)
+            return
+
         await websocket.accept()
+        _track_websocket(websocket)
         sub = _BROKER.subscribe(run_id)
         await websocket.send_text(json.dumps({"type": "subscribed", "run_id": run_id}))
         try:
             while True:
+                if is_shutting_down():
+                    await websocket.close(code=WS_CLOSE_CODE, reason=WS_CLOSE_REASON)
+                    break
                 event = await sub.queue.get()
                 await websocket.send_text(json.dumps(event, default=str))
                 if event.get("type") in {"completed", "error"}:
@@ -156,6 +203,7 @@ def build_realtime_router() -> Optional[Any]:
             logger.exception("WebSocket stream for run %s errored.", run_id)
         finally:
             _BROKER.unsubscribe(sub)
+            _untrack_websocket(websocket)
             try:
                 await websocket.close()
             except Exception:

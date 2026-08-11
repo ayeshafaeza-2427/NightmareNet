@@ -16,18 +16,28 @@ Per :file:`CLAUDE.md`:
   even without the hosted extras.
 """
 
+import asyncio
 import logging
 import os
-from typing import Any, Dict, List, Optional, Union
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 from nightmarenet import __version__ as core_version
 from nightmarenet_server import __version__ as server_version
+from nightmarenet_server.shutdown import (
+    get_shutdown_coordinator,
+    is_shutting_down,
+    register_signal_handlers,
+    run_graceful_shutdown,
+)
 
 logger = logging.getLogger(__name__)
 
 try:
     from fastapi import Depends, FastAPI, HTTPException
     from fastapi.middleware.cors import CORSMiddleware
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
 
     _FASTAPI_AVAILABLE = True
 except ImportError:
@@ -35,6 +45,8 @@ except ImportError:
     FastAPI = None  # type: ignore[assignment,misc]
     HTTPException = None  # type: ignore[assignment,misc]
     CORSMiddleware = None  # type: ignore[assignment,misc]
+    Request = None  # type: ignore[assignment,misc]
+    JSONResponse = None  # type: ignore[assignment,misc]
     _FASTAPI_AVAILABLE = False
 
 try:
@@ -160,6 +172,68 @@ def _attach_search(app: Any) -> None:
     app.include_router(router)
 
 
+def _health_paths() -> frozenset:
+    return frozenset({"/api/v1/health", "/api/v1/server/health"})
+
+
+def _shutdown_health_payload() -> Dict[str, str]:
+    return {"status": "shutting_down"}
+
+
+def _build_lifespan(app: Any) -> Any:
+    @asynccontextmanager
+    async def lifespan(app: Any) -> AsyncIterator[None]:
+        _init_db_safe()
+
+        loop = asyncio.get_running_loop()
+        shutdown_task: Optional[asyncio.Task] = None
+
+        def _schedule_shutdown() -> None:
+            nonlocal shutdown_task
+            get_shutdown_coordinator().begin_shutdown()
+            if shutdown_task is None or shutdown_task.done():
+                shutdown_task = loop.create_task(_graceful_shutdown())
+
+        async def _graceful_shutdown() -> None:
+            try:
+                from nightmarenet_server.realtime.websocket import close_all_websockets
+            except ImportError:
+                close_all_websockets = None  # type: ignore[assignment,misc]
+
+            await run_graceful_shutdown(
+                close_websockets=close_all_websockets,
+            )
+
+        register_signal_handlers(loop, _schedule_shutdown)
+
+        yield
+
+        if not is_shutting_down():
+            await _graceful_shutdown()
+        elif shutdown_task is not None and not shutdown_task.done():
+            await shutdown_task
+
+    return lifespan
+
+
+def _attach_shutdown_middleware(app: Any) -> None:
+    if Request is None or JSONResponse is None:
+        return
+
+    @app.middleware("http")
+    async def shutdown_gate(request: Request, call_next: Any) -> Any:
+        if not is_shutting_down():
+            return await call_next(request)
+
+        if request.url.path in _health_paths():
+            return JSONResponse(_shutdown_health_payload(), status_code=503)
+
+        return JSONResponse(
+            {"detail": "Server is shutting down"},
+            status_code=503,
+        )
+
+
 def _init_db_safe() -> None:
     """Best-effort init_db; never crash app startup."""
     try:
@@ -202,7 +276,10 @@ def create_app() -> Optional[Any]:
         version=f"{server_version}+core{core_version}",
         docs_url="/docs",
         redoc_url="/redoc",
+        lifespan=_build_lifespan(None),
     )
+
+    _attach_shutdown_middleware(app)
 
     app.add_middleware(
         CORSMiddleware,
@@ -227,12 +304,10 @@ def create_app() -> Optional[Any]:
     if core_app is not None:
         app.mount("/", core_app)
 
-    @app.on_event("startup")
-    async def _on_startup() -> None:
-        _init_db_safe()
-
     @app.get("/api/v1/server/health", tags=["System"])
-    async def hosted_health() -> Dict[str, Union[str, bool]]:
+    async def hosted_health() -> Any:
+        if is_shutting_down():
+            return JSONResponse(_shutdown_health_payload(), status_code=503)
         return {
             "status": "ok",
             "server_version": server_version,

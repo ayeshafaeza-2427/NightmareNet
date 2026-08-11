@@ -64,6 +64,8 @@ RUN chmod +x /usr/local/bin/worker-entrypoint.sh \
 
 USER nightmare
 
+STOPSIGNAL SIGTERM
+
 # Real liveness probe — TCP-connects to the broker and, when Celery is
 # installed, asks the worker to respond to a ping. The previous one-liner
 # (`os.environ.get(NIGHTMARENET_REDIS_URL)`) was a tautology because the

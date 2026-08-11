@@ -62,6 +62,7 @@ def build_celery_app() -> Optional[Any]:
         backend=result_backend,
         include=_default_modules(),
     )
+    grace_seconds = int(os.environ.get("NIGHTMARENET_SHUTDOWN_GRACE_SECONDS", "25"))
     app.conf.update(
         task_default_queue=queue,
         task_serializer="json",
@@ -74,9 +75,38 @@ def build_celery_app() -> Optional[Any]:
         worker_prefetch_multiplier=1,
         broker_connection_retry_on_startup=True,
         result_expires=60 * 60 * 24 * 7,
+        worker_soft_shutdown_timeout=grace_seconds,
+        task_soft_time_limit=grace_seconds,
     )
     app.autodiscover_tasks(packages=_default_modules(), force=True)
+    _register_worker_shutdown_handlers(app)
     return app
+
+
+def _register_worker_shutdown_handlers(app: Any) -> None:
+    """Revoke pending tasks on worker shutdown; let running tasks finish."""
+    try:
+        from celery.signals import worker_shutting_down
+    except ImportError:
+        return
+
+    @worker_shutting_down.connect
+    def _on_worker_shutting_down(sender: Any, **kwargs: Any) -> None:
+        logger.info("Celery worker shutting down — revoking pending tasks")
+        try:
+            inspect = app.control.inspect([sender.hostname])
+            reserved = inspect.reserved() if inspect is not None else None
+            if not reserved:
+                return
+            for _worker, tasks in reserved.items():
+                for task in tasks:
+                    request = task.get("request", task)
+                    task_id = request.get("id") if isinstance(request, dict) else None
+                    if task_id:
+                        app.control.revoke(task_id, terminate=False)
+                        logger.info("Revoked pending task %s", task_id)
+        except Exception:
+            logger.exception("Failed to revoke pending Celery tasks during shutdown")
 
 
 celery_app: Optional[Any] = build_celery_app()
